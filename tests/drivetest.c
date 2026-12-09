@@ -2,7 +2,7 @@
 #include <stdlib.h>
 /* Drive board check without a wheel: runs src/platform/ffb.c's board on a simulated wheel (inertia, friction,
  * motor torque from the board's power), prints the calibration result and the motor output for some commands.
- * build: see tools/build.py? (manual) clang tests/drivetest.c src/cpu/z80.c -Isrc -ldinput8 -ldxguid -lole32 -lwinmm */
+ * build: clang tests/drivetest.c src/cpu/z80.c -Isrc -ldinput8 -ldxguid -lole32 -lwinmm -luser32 */
 #include "../src/platform/ffb.c"
 LPDIRECTINPUTDEVICE8 input_wheel; int input_wheel_ff; volatile float input_wheel_pos; CRITICAL_SECTION input_wheel_lock;
 void input_wheel_poll(void) {}

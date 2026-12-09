@@ -94,6 +94,8 @@ static void script_inputs(void)
         if (!strcmp(name, "coin")) m2_inputs.in0 &= (uint8_t)~0x01;
         else if (!strcmp(name, "start")) m2_inputs.in0 &= (uint8_t)~0x10;
         else if (!strcmp(name, "gas")) m2_inputs.analog[1] = 0xe0;
+        else if (!strcmp(name, "left")) m2_inputs.analog[0] = 0x20;
+        else if (!strcmp(name, "right")) m2_inputs.analog[0] = 0xe0;
     }
 }
 
@@ -110,7 +112,26 @@ static void on_frame(void)
     int16_t hs = m2.stub[0x104] ? *(int16_t *)m2.stub[0x104] : 0, vs = m2.stub[0x106] ? *(int16_t *)m2.stub[0x106] : 0;
     M2Video in = { m2.tile_ram, m2.char_ram, (const uint16_t *)m2.pal_page, (const uint16_t *)m2.xlat_page,
                    &m2.geo_frame, (const uint32_t *)m2.texram0, (const uint32_t *)m2.texram1, m2.lumaram, 84 + hs, 130 + vs,
-                   NULL, NULL, NULL, NULL, NULL, NULL };
+                   NULL, NULL, NULL, NULL, NULL, NULL, NULL, 0, 0 };
+    {   /* the sky panorama, as the game's column writer 0x1DFD0 reads it: [[0x5FE5E4]] + 8 = 8 segments of 32 columns,
+         * each {+4 rows, +8 columns, +0xC names [row][column]}, written to layer 2 from row 6; the tilemap holds
+         * the 64 columns from (-[0x5FE11A] >> 8) & 255 */
+        static uint16_t pano[64 * 256];
+        uint32_t p = rd32(&m2.cpu, 0x5fe5e4), r13 = p ? rd32(&m2.cpu, p) : 0;
+        if (r13 && rd32(&m2.cpu, r13 + 8)) {
+            int rows = (int)rd32(&m2.cpu, rd32(&m2.cpu, r13 + 8) + 4), ok = rows > 0 && rows <= 58;
+            for (int s = 0; s < 8 && ok; s++) {
+                uint32_t seg = rd32(&m2.cpu, r13 + 8 + 4 * s);
+                if (!seg || (int)rd32(&m2.cpu, seg + 4) != rows || rd32(&m2.cpu, seg + 8) != 32) { ok = 0; break; }
+                for (int row = 0; row < rows; row++)
+                    for (int c = 0; c < 32; c++) {
+                        uint32_t a = seg + 0xc + 2 * (row * 32 + c);
+                        pano[row * 256 + s * 32 + c] = (uint16_t)(rd32(&m2.cpu, a & ~3u) >> ((a & 2) * 8));
+                    }
+            }
+            if (ok) { in.pano = pano; in.pano_rows = rows; in.pano_start = ((0x10000 - (rd32(&m2.cpu, 0x5fe118) >> 16)) & 0xffff) >> 8; }
+        }
+    }
     m2video_frame(&in, r.right - r.left, r.bottom - r.top);
     if (shot_path && m2.frame >= shot_frame) save_shot(r.right - r.left, r.bottom - r.top);
     SwapBuffers(dc);
@@ -133,14 +154,40 @@ static void on_frame(void)
         last_hash = h;
         if ((m2.frame % 300) == 0) { fprintf(stderr, "3D: %d of 300 frames new\n", changed); changed = 0; }
     }
+    {   /* diagnostic: M2_TGPTRACE=frame prints the next 60000 words sent to and from the TGP from that frame on */
+        static long long at = -2; extern int tgp_trace;
+        if (at == -2) { const char *e = getenv("M2_TGPTRACE"); at = e ? atoll(e) : -1; }
+        if (at >= 0 && m2.frame == (unsigned long long)at) tgp_trace = 60000;
+    }
+    {   /* diagnostic: M2_POLYDUMP=frame writes that frame's polygon list to work/polys.txt */
+        static long long dump_at = -2;
+        if (dump_at == -2) { const char *e = getenv("M2_POLYDUMP"); dump_at = e ? atoll(e) : -1; }
+        if (dump_at >= 0 && m2.frame == (unsigned long long)dump_at) {
+            FILE *o = fopen("work/polys.txt", "w");
+            for (int i = 0; o && i < m2.geo_frame.count; i++) {
+                const M2Poly *p = &m2.geo_frame.polys[i];
+                float zmin = 1e30f, xs = 0, ys = 0;
+                for (int k = 0; k < p->n; k++) { if (p->z[k] < zmin) zmin = p->z[k]; xs += p->x[k] / p->z[k]; ys += p->y[k] / p->z[k]; }
+                fprintf(o, "%d n %d th %04x %04x %04x %04x luma %02x z %.1f sx %.3f sy %.3f win %d\n", i, p->n, p->th[0], p->th[1],
+                        p->th[2], p->th[3], p->luma, zmin, xs / p->n, ys / p->n, p->window);
+            }
+            if (o) fclose(o);
+            o = fopen("work/dump_luma.bin", "wb"); if (o) { fwrite(m2.lumaram, 1, 0x8000, o); fclose(o); }
+            o = fopen("work/dump_pal.bin", "wb"); if (o) { fwrite(m2.pal_page, 1, 0x4000, o); fclose(o); }
+            o = fopen("work/dump_xlat.bin", "wb"); if (o) { fwrite(m2.xlat_page, 1, 0xc000, o); fclose(o); }
+        }
+    }
     if ((m2.frame % 300) == 0)
         fprintf(stderr, "frame %llu, %d polygons, %d windows\n", (unsigned long long)m2.frame, m2.geo_frame.count, m2.geo_frame.windows);
 }
 
 /* port options (nvram/daytona_port.ini), as in the Motor Raid port: widescreen 0 off, 1 16:10, 2 16:9, 3 21:9;
- * resolution 0 auto, n = n x 384 lines; dither 0 off (translucent polygons blended 50%), 1 original, 2 scaled */
+ * resolution 0 auto, n = n x 384 lines; dither 0 off (translucent polygons blended 50%), 1 original, 2 scaled;
+ * texture_filter 0 nearest, 1 bilinear (original); anisotropy 1 off .. 16; draw_distance 0 original, 1 whole course;
+ * lod 0 original, 1 always the full models; sort_bits (experiment) 12 = full sort key precision, fewer = coarser */
 static const float kAspect[] = { 0, 16.0f / 10.0f, 16.0f / 9.0f, 21.0f / 9.0f };
-static int port_wide, port_res = 1, port_dither = 1;
+static int port_wide, port_res = 1, port_dither = 1, port_filter = 1, port_aniso = 1;
+extern int m2_inf_draw, m2_max_detail;
 
 static void port_load(void)
 {
@@ -151,7 +198,12 @@ static void port_load(void)
             fprintf(f, "# Daytona USA port options (the arcade settings are in the EEPROM file)\n"
                        "# graphics (widescreen: 0 off, 1 16:10, 2 16:9, 3 21:9; resolution: 0 auto, n = n x 384 lines;\n"
                        "# dither: 0 off = translucent polygons blended 50%%, 1 original checkerboard, 2 checkerboard in output pixels)\n"
-                       "widescreen=%d\nresolution=%d\ndither=%d\n", port_wide, port_res, port_dither);
+                       "# texture_filter: 0 nearest, 1 bilinear (original); anisotropy: 1 off .. 16\n"
+                       "# draw_distance: 0 original, 1 the whole course; lod: 0 original, 1 always the full car models\n"
+                       "# sort_bits: EXPERIMENT, polygon sort key precision 0-12 (12 = full, as before; fewer = near polygons share a key\n"
+                       "#   and draw in the game's list order), not known hardware behaviour\n"
+                       "widescreen=%d\nresolution=%d\ndither=%d\ntexture_filter=%d\nanisotropy=%d\ndraw_distance=%d\nlod=%d\nsort_bits=%d\n",
+                       port_wide, port_res, port_dither, port_filter, port_aniso, m2_inf_draw, m2_max_detail, m2geo_sort_bits);
             fclose(f);
         }
         return;
@@ -161,6 +213,11 @@ static void port_load(void)
         if (sscanf(line, "widescreen=%d", &v) == 1) port_wide = v < 0 || v > 3 ? 0 : v;
         else if (sscanf(line, "resolution=%d", &v) == 1) port_res = v < 0 ? 1 : v;
         else if (sscanf(line, "dither=%d", &v) == 1) port_dither = v < 0 || v > 2 ? 1 : v;
+        else if (sscanf(line, "texture_filter=%d", &v) == 1) port_filter = v != 0;
+        else if (sscanf(line, "anisotropy=%d", &v) == 1) port_aniso = v < 1 ? 1 : v > 16 ? 16 : v;
+        else if (sscanf(line, "draw_distance=%d", &v) == 1) m2_inf_draw = v != 0;
+        else if (sscanf(line, "lod=%d", &v) == 1) m2_max_detail = v != 0;
+        else if (sscanf(line, "sort_bits=%d", &v) == 1) m2geo_sort_bits = v < 0 ? 0 : v > 12 ? 12 : v;
     }
     fclose(f);
 }
@@ -188,12 +245,14 @@ int main(int argc, char **argv)
     RegisterClassA(&wc);
     CreateDirectoryA("nvram", NULL);
     port_load();
+    if (getenv("M2_SORTBITS")) m2geo_sort_bits = atoi(getenv("M2_SORTBITS"));   /* test renders */
     if (aspect < 0) aspect = kAspect[port_wide];
     if (res < 0) res = port_res;
     /* widescreen: the arcade picture fills 4:3, the frame grows sideways to the asked shape */
     if (aspect > 0 && aspect < 4.0f / 3.0f) aspect = 4.0f / 3.0f;
+    { extern float m2_cull_x; if (aspect > 0) m2_cull_x = 4.0f / 3.0f / aspect; }
     m2video_config(aspect > 0 ? (int)(496.0f * aspect * 0.75f + 0.5f) : 496, aspect, res);
-    m2video_options(port_dither, 1);
+    m2video_options(port_dither, port_filter, port_aniso);
     int ww = aspect > 0 ? (int)(384 * scale * aspect + 0.5f) : 496 * scale;
     RECT r = { 0, 0, ww, 384 * scale };
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);

@@ -38,6 +38,12 @@ extern int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD (src/video/m2ge
 extern int m2geo_head_cam;   /* Manx TT HEAD CAMERA (src/video/m2geo.c) */
 extern int m2geo_head_tilt;   /* its tilt up, degrees */
 extern int m2geo_head_smooth;   /* its smoothing, 0..3 */
+extern int m2geo_sort_bits;   /* EXPERIMENT: sort key mantissa bits kept, 12 = all (src/video/m2geo.c) */
+extern int m2geo_log_objects;
+#include <stdio.h>
+extern FILE *m2geo_export;   /* model export: objects of the frame parsed are listed here */
+const uint16_t *m2geo_texture_ram(void);
+const uint32_t *m2geo_pram(int k);   /* polygon RAM 0 / 1 (0x8000 words), for the model export */   /* diagnostic: print the objects of the next frame parsed */
 
 /* Runs MAME's geo_parse over the list: render_frame_start, then every command until END. */
 void m2geo_parse(const M2GeoSources *src, M2Frame *out);

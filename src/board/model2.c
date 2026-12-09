@@ -28,6 +28,7 @@
 
 M2 m2;
 int m2_max_detail;   /* no levels of detail (--max-detail, graphics menu) */
+float m2_cull_x = 1.0f;   /* widescreen: the game's sideways frustum tests scaled by 4:3 / aspect */
 int m2_inf_draw;     /* no draw distance (--max-detail, graphics menu) */
 int m2_onboard_rider, m2_hide_head, m2_skip_part, m2_part_n;   /* Manx TT ONBOARD RIDER: patches in tools/i960recomp.py */
 int m2_segal_unlocked, m2_segal_done;   /* settings menu SEGAL option; the patch in tools/i960recomp.py */
@@ -379,7 +380,34 @@ void m2_scheduler(I960 *c)
             tgp_catch_up();
             M2GeoSources src = { (const uint32_t *)m2.bufferram, m2.geo_read_start, m2.polygon_rom, POLY_ROM_BYTES / 4 - 1,
                                  m2.texture_rom, 0x1000000 / 2 - 1, m2.xlat_page[0xc000] };
+            { static long long at = -2; if (at == -2) { const char *e = getenv("M2_OBJLOG"); at = e ? atoll(e) : -1; }
+              m2geo_log_objects = at >= 0 && m2.frame == (uint64_t)at; }   /* diagnostic */
+            /* model export: M2_EXPORT=frame writes work/export/ (objects.txt and the memories tools/daytona_export.py reads) */
+            static long long ex_at = -2;
+            if (ex_at == -2) { const char *e = getenv("M2_EXPORT"); ex_at = e ? atoll(e) : -1; }
+            if (ex_at >= 0 && m2.frame >= (uint64_t)ex_at && !m2geo_export) {
+                ex_at = -1;
+                CreateDirectoryA("work\\export", NULL);
+                m2geo_export = fopen("work/export/objects.txt", "w");
+            }
             m2geo_parse(&src, &m2.geo_frame);
+            m2geo_log_objects = 0;
+            if (m2geo_export) {
+                fclose(m2geo_export);
+                m2geo_export = NULL;
+                struct { const char *n; const void *p; size_t len; } d[] = {
+                    { "poly.bin", m2.polygon_rom, POLY_ROM_BYTES }, { "tex.bin", m2.texture_rom, 0x1000000 },
+                    { "geotex.bin", m2geo_texture_ram(), 0x20000 }, { "pram0.bin", m2geo_pram(0), 0x20000 }, { "pram1.bin", m2geo_pram(1), 0x20000 }, { "texram0.bin", m2.texram0, 0x200000 },
+                    { "texram1.bin", m2.texram1, 0x200000 }, { "luma.bin", m2.lumaram, 0x8000 },
+                    { "pal.bin", m2.pal_page, 0x4000 }, { "xlat.bin", m2.xlat_page, 0xc000 } };
+                for (size_t k = 0; k < sizeof d / sizeof d[0]; k++) {
+                    char path[64];
+                    snprintf(path, sizeof path, "work/export/%s", d[k].n);
+                    FILE *o = fopen(path, "wb");
+                    if (o) { fwrite(d[k].p, 1, d[k].len, o); fclose(o); }
+                }
+                fprintf(stderr, "model export: frame %llu written to work/export\n", (unsigned long long)m2.frame);
+            }
             m2.geo_frames++;
         }
         if (m2.intena & 1) { m2.intreq |= 1; irq_update(); }
@@ -592,6 +620,14 @@ uint32_t m2_mmio_read(I960 *c, uint32_t a, int size)
 void m2_mmio_write(I960 *c, uint32_t a, uint32_t v, int size)
 {
     (void)c;
+    if (a >= 0x12000000 && a < 0x12820000 && getenv("M2_TEXLOG")) {   /* diagnostic: texture/luma writers */
+        static uint32_t last_ip, last_a, run; static int lines;
+        if (c->ip != last_ip || a != last_a + 4) {
+            if (run && lines < 4000) { lines++; fprintf(stderr, "texwrite: ip %08x, %u writes ending %08x (frame %llu)\n", last_ip, run, last_a, (unsigned long long)m2.frame); }
+            run = 0;
+        }
+        last_ip = c->ip; last_a = a; run++;
+    }
     if ((a >= 0x1000000 && a < 0x1020000) || (a >= 0x1100000 && a < 0x1120000)) {   /* tile RAM (and its mirrors) */
         uint32_t off = a & 0xffff;
         memcpy(m2.tile_ram + off, &v, (size_t)size);

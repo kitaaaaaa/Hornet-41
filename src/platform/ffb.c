@@ -18,7 +18,7 @@
  * moves the wrong way during that, the force direction is flipped and the board restarted (logged).
  *
  * Output: one DirectInput constant force on the wheel axis, magnitude = power / 63 x gain (nvram/daytona_input.ini
- * ffb_gain, percent, default 100). */
+ * ffb_gain, percent, default 100; during calibration also x calib_gain, percent, default 200). */
 #define DIRECTINPUT_VERSION 0x0800
 #include <windows.h>
 #include <mmsystem.h>
@@ -36,16 +36,18 @@ extern CRITICAL_SECTION input_wheel_lock;
 extern void input_wheel_poll(void);
 
 static Z80 z;
-static uint8_t rom[0x8000], ram[0x2000];
+static uint8_t rom[0x8000], rom_orig[0x8000], ram[0x2000];   /* rom_orig: as read, for the ROM check after a reset */
 static uint8_t io1[16], io2[16], dir1, dir2;
 static volatile uint8_t cmd_latch;
 static uint8_t adc_shift;
 static uint8_t dip = 0xff;           /* all switches off */
 static int gain = 100;
+static int calib_gain = 200;   /* extra force while the board calibrates, percent (ini calib_gain) */
+static int nodz_done;   /* deadzone bytes changed (drive_nodeadzone) */
 static volatile int motor_dir, motor_pow;   /* 0 off, 1 left, 2 right; 0-63 */
 static int flip;                     /* force sign correction found during calibration */
 static int calib_adc;                /* wheel position when calibration started */
-static int calib;                    /* 0 before the calibration routine (0x05aa), 1 in it, 2 after it (0x065d) */
+static volatile int calib;                  /* 0 before the calibration routine (0x05aa), 1 in it, 2 after it (0x065d) */
 static LPDIRECTINPUTEFFECT eff;
 
 static uint8_t wheel_adc(void)
@@ -103,15 +105,38 @@ static void board_reset(void)
 {
     memset(ram, 0, sizeof ram); memset(io1, 0, sizeof io1); memset(io2, 0, sizeof io2);
     dir1 = dir2 = 0; motor_dir = motor_pow = 0; calib = 0;
+    memcpy(rom, rom_orig, sizeof rom); nodz_done = 0;
     z80_reset(&z);
 }
 
 /* one board interrupt period: 4096 cycles */
+/* applied once the board has passed its power-on ROM check (0x0121: the XOR of bytes 0x0000-0x0AEE must be 0,
+ * else error 0x0A9A), which the changed bytes would fail */
+static void drive_nodeadzone(void)
+{
+    /* no centring deadzone (user's choice). The board program's own: the wheel's side of centre (0x027D: e135
+         * 2 above centre + 2, 1 at or below centre - 3, else 0) and the spring of mode 0x38 (0x0356: nothing under 8
+         * from centre, then a ramp from distance 8 to 0x18, 0x03B5); the side-driven pushes (0x0423) ramp from 3 to
+         * 0x15. Now: any distance off centre has a side, and each ramp starts at distance 1 (shifted in by its
+         * deadzone, the same curve past it). */
+        static const struct { uint16_t a; uint8_t from, to; } nodz[] = {
+            { 0x0292, 0x02, 0x00 }, { 0x029b, 0x05, 0x01 },   /* side: above centre / below centre */
+            { 0x035a, 0x08, 0x01 },                           /* mode 0x38: spring from distance 1 */
+            { 0x03b9, 0x18, 0x11 }, { 0x03be, 0x07, 0x00 },   /* its ramp, 7 nearer centre */
+            { 0x043a, 0x15, 0x13 }, { 0x043f, 0x02, 0x00 },   /* the side-driven ramp, 2 nearer centre */
+        };
+        for (size_t i = 0; i < sizeof nodz / sizeof nodz[0]; i++) {
+            if (rom[nodz[i].a] == nodz[i].from) rom[nodz[i].a] = nodz[i].to;
+            else fprintf(stderr, "ffb: drive ROM byte %04x is %02x, not %02x: deadzone left as is\n", nodz[i].a, rom[nodz[i].a], nodz[i].from);
+        }
+}
+
 static void board_tick(void)
 {
     z.irq = 1;
     int64_t end = z.cycles + 4096;
     while (z.cycles < end) {
+        if (z.pc == 0x013b && !nodz_done) { drive_nodeadzone(); nodz_done = 1; }   /* past the ROM check */
         if (z.pc == 0x05aa && !calib) { calib = 1; calib_adc = wheel_adc(); }
         else if (z.pc == 0x065d && calib == 1) calib = 2;
         z.cycles += z80_step(&z);
@@ -121,7 +146,7 @@ static void board_tick(void)
 static void set_force(int dir, int pow)
 {
     if (!eff) return;
-    LONG mag = (LONG)((int64_t)pow * DI_FFNOMINALMAX / 63 * gain / 100);
+    LONG mag = (LONG)((int64_t)pow * DI_FFNOMINALMAX / 63 * gain / 100 * (calib == 1 ? calib_gain : 100) / 100);
     if (mag > DI_FFNOMINALMAX) mag = DI_FFNOMINALMAX;
     /* DirectInput: a positive force on the X axis comes from +X, pushing the wheel toward -X (left) */
     if (dir == 2) mag = -mag;
@@ -157,6 +182,9 @@ static DWORD WINAPI drive_thread(LPVOID arg)
             input_wheel_poll();
             board_tick();
             ticks++;
+            if (calib == 1 && ticks % 977 == 0)   /* calibration trace: one line a second */
+                fprintf(stderr, "ffb: calibrating: motor %s power %d/63, wheel %02x (start %02x)\n",
+                        motor_dir == 1 ? "left" : motor_dir == 2 ? "right" : "off", motor_pow, wheel_adc(), calib_adc);
             /* calibration: the board pushes left first; if the wheel goes right instead,
                the force sign is the other way round on this wheel */
             if (calib == 1 && motor_dir == 1 && wheel_adc() >= calib_adc + 0x18) {
@@ -187,13 +215,14 @@ void ffb_init(HWND window)
     FILE *fi = fopen("nvram/daytona_input.ini", "r");
     if (fi) {
         char line[128];
-        while (fgets(line, sizeof line, fi)) { sscanf(line, "ffb_gain=%d", &gain); unsigned d; if (sscanf(line, "drive_dip=%x", &d) == 1) dip = (uint8_t)d; }
+        while (fgets(line, sizeof line, fi)) { sscanf(line, "ffb_gain=%d", &gain); sscanf(line, "calib_gain=%d", &calib_gain); unsigned d; if (sscanf(line, "drive_dip=%x", &d) == 1) dip = (uint8_t)d; }
         fclose(fi);
     }
     if (!input_wheel || !input_wheel_ff) { fprintf(stderr, "ffb: no force feedback wheel; drive board not started\n"); return; }
     FILE *f = fopen("roms/epr-16488a.ic12", "rb");
     if (!f || fread(rom, 1, sizeof rom, f) != sizeof rom) { fprintf(stderr, "ffb: roms/epr-16488a.ic12 missing\n"); if (f) fclose(f); return; }
     fclose(f);
+    memcpy(rom_orig, rom, sizeof rom);
     DICONSTANTFORCE cf = { 0 };
     LONG dirs[1] = { 1 };
     DWORD axes[1] = { DIJOFS_X };
@@ -209,4 +238,13 @@ void ffb_init(HWND window)
     HANDLE h = CreateThread(NULL, 0, drive_thread, NULL, 0, NULL);
     if (h) { SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL); CloseHandle(h); }
     fprintf(stderr, "ffb: drive board running (DIP %02x, gain %d%%)\n", dip, gain);
+    /* the cabinet's drive board calibrates when the cabinet is switched on, before the game is up: start the game
+       only once it has finished (the window stays responsive; closing it quits) */
+    SetWindowTextA(window, "Daytona USA - calibrating wheel, hands off");
+    while (calib != 2) {
+        MSG m;
+        while (PeekMessageA(&m, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&m); DispatchMessageA(&m); }
+        Sleep(10);
+    }
+    SetWindowTextA(window, "Daytona USA");
 }

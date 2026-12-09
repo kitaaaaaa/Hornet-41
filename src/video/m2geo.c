@@ -194,6 +194,7 @@ static void head_matrix(void)   /* G.matrix from the game's matrix, through the 
     else memcpy(G.matrix, head_raw, sizeof head_raw);
 }
 int m2geo_smooth_shading;
+int m2geo_log_objects;
 static float vlum[4] = { -1, -1, -1, -1 };   /* SMOOTH SHADING: the corners of the polygon being pushed (v0..v3) */   /* graphics option SHALLOW ROAD: drop a polygon as facing away only when its corners agree */
 
 /* ---------------- helpers ---------------- */
@@ -224,8 +225,20 @@ static void normalize3(V3 *v)
 static int sext12(uint32_t v) { v &= 0xfff; return (v & 0x800) ? -(int)(0x800 - (v & 0x7ff)) : (int)v; }
 static int sext5(uint32_t v) { v &= 0x1f; return (v & 0x10) ? (int)v - 0x20 : (int)v; }
 
+/* EXPERIMENT (port option sort_bits, not known hardware behaviour): mantissa bits of the sort key kept, 12 = all
+ * (the 4.12 key as MAME has it). Fewer make polygons a little apart in depth share a key; shared keys draw in the
+ * order the game lists them (src/video/m2video.c draw_cmp), later on top. */
+int m2geo_sort_bits = 12;
+
 /* 1.8.23 float to 4.12 float, as MAME float_to_zval */
+static uint16_t float_to_zval_full(float f, int32_t z_adjust);
 static uint16_t float_to_zval(float f, int32_t z_adjust)
+{
+    uint16_t k = float_to_zval_full(f, z_adjust);
+    if (m2geo_sort_bits < 12 && m2geo_sort_bits >= 0) k &= (uint16_t)~((1u << (12 - m2geo_sort_bits)) - 1u);
+    return k;
+}
+static uint16_t float_to_zval_full(float f, int32_t z_adjust)
 {
     int32_t fpint = (int32_t)f2u(f);
     int32_t exponent = ((fpint >> 23) & 0xff) - ((z_adjust >> 23) & 0xff);
@@ -263,6 +276,7 @@ static int clip_polygon(const PV *v, int n, PV *out, Plane pl)
 }
 
 static uint8_t cur_bank;   /* bank of the object being parsed (M2GEO_BANK1_WORD) */
+static uint32_t log_oba;   /* diagnostic: the object being parsed (M2_OBJLOG) */
 
 static uint16_t tex16(uint32_t addr)
 {
@@ -310,6 +324,9 @@ static void process_polygon(int nv, uint32_t attr)
     default: zvalue = 1e10f; break;
     }
     R.polygon_z = zvalue;
+    if (m2geo_log_objects)   /* diagnostic: every polygon's sort data */
+        fprintf(stderr, "poly obj %08x attr %08x zmode %u cull %d min %g max %g key %04x th0 %04x\n", log_oba, attr,
+                (attr >> 10) & 3, cull, (double)min_z, (double)max_z, float_to_zval(zvalue, R.z_adjust), tex16(cb[1]));
 
     if (!cull) {
         PV a[8], b[8];
@@ -431,6 +448,7 @@ static void focus(V3 *p) { p->x *= G.focus.x; p->y *= G.focus.y; }
 static float luminance(uint32_t attr, V3 normal, float dotl, float dotp, int specular)
 {
     float lum = (dotl * dotp) < 0 ? 0.0f : fabsf(dotl);
+    { static int ns = -1; if (ns < 0) ns = getenv("M2_NOSPEC") != NULL; if (ns) specular = 0; }   /* diagnostic */
     if (specular) {
         float spec = ((2 * dotl) * normal.z) - G.light.z;
         uint32_t sc = G.tp[(attr >> 18) & 0x1f].spec_control;
@@ -640,6 +658,21 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
     case 0x00: push(op >> 23); break;   /* nop */
     case 0x01: case 0x11: {             /* object data */
         uint32_t tpa = in[0], tha = in[1], oba = in[2], obc = in[3];
+        log_oba = oba;
+        if (m2geo_export) {   /* model export (M2_EXPORT): every object of the frame, with its matrix and lighting */
+            extern uint32_t geo_chain[0x8000][4];
+            const uint32_t *ch = geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff];
+            fprintf(m2geo_export, "obj %08x %u %08x %08x mode %x win %d by %05x %05x %05x m", oba, obc, tpa, tha, G.mode, R.cur_window,
+                    ch[0], ch[1], ch[2]);
+            for (int k = 0; k < 12; k++) fprintf(m2geo_export, " %.9g", (double)G.matrix[k]);
+            fprintf(m2geo_export, " light %.9g %.9g %.9g\n", (double)G.light.x, (double)G.light.y, (double)G.light.z);
+        }
+        if (m2geo_log_objects) {   /* diagnostic: this frame's objects and the routines that listed them */
+            extern uint32_t geo_chain[0x8000][4];
+            const uint32_t *ch = geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff];
+            fprintf(stderr, "obj %08x count %5u tex %08x hdr %08x  by %05x %05x %05x  pos %g %g %g\n", oba, obc, tpa, tha,
+                    ch[0], ch[1], ch[2], (double)G.matrix[9], (double)G.matrix[10], (double)G.matrix[11]);
+        }
         if (hud_win && head_corr_on) {   /* the HUD's 3D window: only the needle moves with the head camera */
             if (oba == 0x0082da22) {
                 float z0 = head_raw[11], z1 = G.matrix[11];
@@ -672,6 +705,7 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
         else { obp = &G.pram0[oba & 0x7fff]; obend = G.pram0 + 0x8000; }
         if (obc == 0) obc = 0xfffff;
         cur_bank = (oba & 0x01800000) == 0x00800000 && (oba & 0x7fffff) >= M2GEO_BANK1_WORD;
+        if (getenv("M2_TPLOG") && (G.mode & 1)) { static int lines; if (lines++ < 20) fprintf(stderr, "specular object: mode %x, %u words\n", G.mode, obc); }
         parse_object(obp, obc, (G.mode & 2) == 0, (G.mode & 1) != 0, obend);
         cur_bank = 0;
         break;
@@ -724,6 +758,12 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
             G.tp[index].spec_control = (prm >> 24) & 0xff;
             G.tp[index].spec_scale = (float)((prm >> 16) & 0xff);
             G.coef[index] = u2f(*in++);
+            if (getenv("M2_TPLOG")) {   /* diagnostic: lighting parameters as the game sets them */
+                static uint32_t seen[32]; static int lines;
+                if (seen[index] != prm + 1 && lines < 400) { lines++; seen[index] = prm + 1;
+                    fprintf(stderr, "tp %2u: diffuse %3u ambient %3u spec_scale %3u spec_control %02x coef %g\n", index,
+                            prm & 0xff, (prm >> 8) & 0xff, (prm >> 16) & 0xff, prm >> 24, (double)G.coef[index]); }
+            }
             index = (index + 1) & 0x1f;
         }
         break;
@@ -819,8 +859,14 @@ int m2geo_trace_frame = -1;      /* capture: M2_GEOTRACE */
 const uint16_t *m2geo_texture_ram(void) { return R.texture_ram; }   /* capture: geometrizer texture RAM (0x10000 u16) */
 static int dump_left;
 
+FILE *m2geo_export;
+const uint32_t *m2geo_pram(int k) { return k ? G.pram1 : G.pram0; }   /* model export */
+
 void m2geo_parse(const M2GeoSources *src, M2Frame *out)
 {
+    if (m2geo_export)   /* the texture parameters as the frame starts (op 0x0b may change them later in the list) */
+        for (int k = 0; k < 32; k++)
+            fprintf(m2geo_export, "tp %d %.9g %.9g\n", k, (double)G.tp[k].diffuse, (double)G.tp[k].ambient);
     static int parsed;
     if (parsed++ == m2geo_dump_frame) dump_left = 40;
     S = src;

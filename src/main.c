@@ -47,8 +47,11 @@ static void on_frame(void)
                 i960_game_frames - gf0, uart_bytes_sent - sent0, uart_busy_reads - busy0);
         gf0 = i960_game_frames; busy0 = uart_busy_reads; sent0 = uart_bytes_sent;
     }
-    { extern int tgp_trace; static uint64_t at; if (!at) { const char *t = getenv("TGP_TRACE_AT"); at = t ? strtoull(t, NULL, 10) : ~0ull; } if (m2.frame == at) tgp_trace = 120; }
-    if (m2.frame >= stop_frame) { report(); exit(0); }
+    { extern int tgp_trace; static uint64_t at; if (!at) { const char *t = getenv("TGP_TRACE_AT"); at = t ? strtoull(t, NULL, 10) : ~0ull; } if (m2.frame == at) { const char *n = getenv("TGP_TRACE_N"); tgp_trace = n ? atoi(n) : 120; } }
+    if (m2.frame >= stop_frame) {
+        if (getenv("M2_RAMDUMP")) { FILE *o = fopen("work/workram.bin", "wb"); if (o) { fwrite(m2.workram, 1, 0x100000, o); fclose(o); } o = fopen("work/tileram.bin", "wb"); if (o) { fwrite(m2.tile_ram, 1, 0x10000, o); fclose(o); } o = fopen("work/tilewriter.bin", "wb"); if (o) { fwrite(m2.tile_writer, 4, 0x4000, o); fclose(o); } }
+        report(); exit(0);
+    }
 }
 
 int main(int argc, char **argv)
@@ -60,6 +63,7 @@ int main(int argc, char **argv)
     m2_init(roms, getenv("M2_EEPROM"));   /* default: blank EEPROM, not saved */
     if (getenv("M2_SOUND")) { extern int snd_start(const char *, int); snd_start(roms, 0); }
     m2.on_frame = on_frame;
+    { extern int m2_inf_draw, m2_max_detail; m2_inf_draw = getenv("M2_INFDRAW") != NULL; m2_max_detail = getenv("M2_MAXDETAIL") != NULL; extern float m2_cull_x; if (getenv("M2_CULLX")) m2_cull_x = (float)atof(getenv("M2_CULLX")); }   /* test switches */
     i960_run(&m2.cpu);
     return 0;
 }

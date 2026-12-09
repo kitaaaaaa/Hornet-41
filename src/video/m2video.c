@@ -28,8 +28,16 @@ static const char *kTileFs =
     "layout(std430, binding = 4) readonly buffer Tiles { uint tw[]; };\n"
     "uniform usampler2D uSheet, uPal, uXlat;\n"
     "uniform int uHigh, uGamma, uRes, uEx;\n"
+    "uniform int uPanoRows, uPanoStart;   /* Daytona sky panorama in tw[] from u16 0x8000 (rows x 256), 0 rows = none */\n"
     "const uint NONE = 0xffffffffu;\n"
     "uint rd16(int i) { uint w = tw[i >> 1]; return (i & 1) != 0 ? (w >> 16u) : (w & 0xffffu); }\n"
+    "uint namePixel(uint name, int sx, int sy, uint tpri, bool opaque)\n"
+    "{\n"
+    "    uint c = name & 0x3fffu;\n"
+    "    uint pen = texelFetch(uSheet, ivec2(int(c >> 7u) * 8 + (sx & 7), int(c & 127u) * 8 + (sy & 7)), 0).r;\n"
+    "    if (!opaque && (pen == 0u || (name >> 15u) != tpri)) return NONE;\n"
+    "    return ((name >> 7u) & 0xffu) * 16u + pen;\n"
+    "}\n"
     "uint tilePixel(int L, int sx, int sy, uint tpri, bool opaque)\n"
     "{\n"
     "    uint name = rd16(L * 0x1000 + ((sy >> 3) & 63) * 64 + ((sx >> 3) & 63));\n"
@@ -53,6 +61,13 @@ static const char *kTileFs =
     "            uint nv = (0u - vscr) & 0x1ffu;\n"
     "            if (((0u - vscr) & 0x200u) == 0u) l ^= 1;\n"
     "            if (uint(y) >= nv) l ^= 1;\n"
+    "            int row = ((y + vs) & 511) >> 3;\n"
+    "            if (l == 2 && (x < 0 || x >= 496) && row >= 6 && row < 6 + uPanoRows) {\n"
+    "                /* widescreen: the sky panorama's own next columns (the tilemap holds 64 of its 256) */\n"
+    "                int cc = (248 - h) >> 3, pc = uPanoStart + ((cc - uPanoStart) & 63);\n"
+    "                int col = (pc + (((x - h) >> 3) - cc)) & 255;\n"
+    "                return namePixel(rd16(0x8000 + (row - 6) * 256 + col), (x - h) & 7, (y + vs) & 511, tpri, opaque);\n"
+    "            }\n"
     "            return tilePixel(l, (x - h) & 511, (y + vs) & 511, tpri, opaque);\n"
     "        }\n"
     "        /* the two layers side by side make one 1024-wide strip; widescreen reads on past the edges */\n"
@@ -92,7 +107,7 @@ static const char *kTileFs =
     "    }\n"
     "    uint pal = texelFetch(uPal, ivec2(int(v), 0), 0).r;\n"
     "    vec3 c = vec3(xl(0, pal), xl(1, pal), xl(2, pal));\n"
-    "    if (uGamma != 0) c = floor(max((c - 64.0) * 255.0 / 191.0, 0.0));\n"
+    "    if (uGamma != 0) c = floor(max((c - 100.0) * 255.0 / 155.0 + 0.5, 0.0));   /* the game colour table: 100 = black (prog writes 100 + colour/31 x luma/32 x 155) */\n"
     "    oColor = vec4(c / 255.0, 1.0);\n"
     "}\n";
 
@@ -138,6 +153,7 @@ static const char *kPolyFs =
     "uniform usampler2D uPal, uXlat;   /* row 0 / rows 0-95: Motor Raid; row 1 / rows 96-191: bank 1 */\n"
     "uniform int uGamma, uRes, uEx;\n"
     "uniform int uDither, uFilter;   /* dither 0 off (blend), 1 native pixels, 2 output pixels; filter 0 nearest */\n"
+    "uniform int uAniso;   /* anisotropic samples, 1 = off (the hardware's single sample) .. 16 */\n"
     "uniform int uLog2[128];\n"
     "int texw, texh, texx, texy, wrapx, wrapy, mirx, miry, sheet0, utexminlod, utexx, utexy, bank;\n"
     "uint sheetWord(int s, uint i) { return bank != 0 ? (s == 0 ? T2[i] : T3[i]) : (s == 0 ? T0[i] : T1[i]); }\n"
@@ -182,6 +198,14 @@ static const char *kPolyFs =
     "    if (tr) { if (t0x == 0xf0u) t0x = t1x & 0xffu; if (t1x == 0xf0u) t1x = t0x & 0xffu; }\n"
     "    return LERP(t0x, t1x, vf);\n"
     "}\n"
+    "uint mipFetch(bool tr, bool utex, int mml, int maxLevel, int u, int v)   /* the hardware's sample: level by depth, blended to the next */\n"
+    "{\n"
+    "    int level = clamp(mml >> 7, 0, maxLevel);\n"
+    "    uint t = fetch(tr, level, u, v);\n"
+    "    if (mml > 0 && level < maxLevel) t = LERP(t, fetch(tr, level + 1, u, v), uint((mml & 127) << 1));\n"
+    "    else if (utex && mml < 0) t = LERP(t, fetch(tr, -1, u, v), uint(min((-mml) >> utexminlod, 127)));\n"
+    "    return t;\n"
+    "}\n"
     "int fastLog2(float v)\n"
     "{\n"
     "    if (v < 0.0) return 0;\n"
@@ -192,6 +216,7 @@ static const char *kPolyFs =
     "uint xl(int ch, uint c, uint luma) { return texelFetch(uXlat, ivec2(int(luma), bank * 96 + ch * 32 + int((c >> uint(ch * 5)) & 31u)), 0).r & 0xffu; }\n"
     "void main()\n"
     "{\n"
+    "    vec2 uvx = dFdx(vUv), uvy = dFdy(vUv);   /* texel footprint of this pixel, for anisotropy */\n"
     "    ivec4 h = P[vPoly * 3], vp = P[vPoly * 3 + 2];\n"
     "    bank = P[vPoly * 3 + 1].z;\n"
     "    ivec2 px = ivec2(int(gl_FragCoord.x) / uRes - uEx, 383 - int(gl_FragCoord.y) / uRes);\n"
@@ -221,11 +246,22 @@ static const char *kPolyFs =
     "        int maxLevel = min(findMSB(min(texw, texh)) - 1, 5);   /* the game stores mips to level 5 at most (below) */\n"
     "        float z = 1.0 / gl_FragCoord.w;\n"
     "        int mml = -h.w + fastLog2(z);\n"
-    "        int level = clamp(mml >> 7, 0, maxLevel);\n"
     "        int u = int(vUv.x * 256.0), v = int(vUv.y * 256.0);\n"
-    "        uint t = fetch(tr, level, u, v);\n"
-    "        if (mml > 0 && level < maxLevel) t = LERP(t, fetch(tr, level + 1, u, v), uint((mml & 127) << 1));\n"
-    "        else if (utex && mml < 0) t = LERP(t, fetch(tr, -1, u, v), uint(min((-mml) >> utexminlod, 127)));\n"
+    "        uint t;\n"
+    "        float lx = length(uvx), ly = length(uvy), lmaj = max(lx, ly), lmin = min(lx, ly);\n"
+    "        int n = uAniso > 1 && lmin > 0.0 ? clamp(int(ceil(lmaj / lmin)), 1, uAniso) : 1;\n"
+    "        if (n <= 1) t = mipFetch(tr, utex, mml, maxLevel, u, v);\n"
+    "        else {   /* n samples along the footprint's long axis, each at the level of 1/n of it */\n"
+    "            int amml = mml - int(128.0 * log2(float(n)) + 0.5);\n"
+    "            vec2 ax = (lx >= ly ? uvx : uvy) * 256.0;\n"
+    "            uint lo = 0u, hi = 0u;\n"
+    "            for (int i = 0; i < n; i++) {\n"
+    "                vec2 o = ax * ((float(i) + 0.5) / float(n) - 0.5);\n"
+    "                uint sm = mipFetch(tr, utex, amml, maxLevel, u + int(o.x), v + int(o.y));\n"
+    "                lo += sm & 0xffu; hi += (sm >> 16) & 0xffu;\n"
+    "            }\n"
+    "            t = (lo / uint(n)) | ((hi / uint(n)) << 16);\n"
+    "        }\n"
     "        if (tr) { if (t < 0x00400000u) discard; t &= 0xffu; }\n"
     "        uint lb = ((th1 & 0xffu) << 7) + (t >> 1);\n"
     "        uint lv = ((bank != 0 ? LU1[(lb >> 2) & 0x1fffu] : LU[(lb >> 2) & 0x1fffu]) >> ((lb & 3u) * 8u)) & 0xffu;\n"
@@ -233,7 +269,7 @@ static const char *kPolyFs =
     "        col &= 0x7fffu;\n"
     "    }\n"
     "    vec3 c = vec3(xl(0, col, luma), xl(1, col, luma), xl(2, col, luma));\n"
-    "    if (uGamma != 0) c = floor(max((c - 64.0) * 255.0 / 191.0, 0.0));\n"
+    "    if (uGamma != 0) c = floor(max((c - 100.0) * 255.0 / 155.0 + 0.5, 0.0));   /* the game colour table: 100 = black (prog writes 100 + colour/31 x luma/32 x 155) */\n"
     "    oColor = vec4(c / 255.0, checker && uDither == 0 ? 0.5 : 1.0);\n"
     "}\n";
 
@@ -278,10 +314,10 @@ static const int kLog2Table[128] = {
 
 static struct {
     GLuint prog, vao, tiles, sheet, pal, xlat;
-    GLint uSheet, uPal, uXlat, uHigh, uGamma;
+    GLint uSheet, uPal, uXlat, uHigh, uGamma, uPanoRows, uPanoStart;
     GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, tex2, tex3, luma1, fbo, fboTex;
-    GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, pDither, pFilter, uRes, uEx;
-    int dither, filter, options_set;   /* graphics options (m2video_options) */
+    GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, pDither, pFilter, pAniso, uRes, uEx;
+    int dither, filter, aniso, options_set;   /* graphics options (m2video_options) */
     GLuint hudProg, hudFbo, hudTex, clsTex;
     GLint hHud, hCls, hRes, hEx, hClP, hClS, hClR;
     int wide_w, ex, res_set, res, fb_w, fb_h; float aspect;   /* frame width (native pixels), extra each side, internal scale */
@@ -363,6 +399,7 @@ int m2video_init(int gamma)
     V.pEx = glGetUniformLocation(V.polyProg, "uEx");
     V.pDither = glGetUniformLocation(V.polyProg, "uDither");
     V.pFilter = glGetUniformLocation(V.polyProg, "uFilter");
+    V.pAniso = glGetUniformLocation(V.polyProg, "uAniso");
     V.hHud = glGetUniformLocation(V.hudProg, "uHud");
     V.hCls = glGetUniformLocation(V.hudProg, "uCls");
     V.hClP = glGetUniformLocation(V.hudProg, "uClP");
@@ -371,6 +408,8 @@ int m2video_init(int gamma)
     V.hRes = glGetUniformLocation(V.hudProg, "uRes");
     V.hEx = glGetUniformLocation(V.hudProg, "uEx");
     V.uSheet = glGetUniformLocation(V.prog, "uSheet");
+    V.uPanoRows = glGetUniformLocation(V.prog, "uPanoRows");
+    V.uPanoStart = glGetUniformLocation(V.prog, "uPanoStart");
     V.uPal = glGetUniformLocation(V.prog, "uPal");
     V.uXlat = glGetUniformLocation(V.prog, "uXlat");
     V.uHigh = glGetUniformLocation(V.prog, "uHigh");
@@ -381,7 +420,7 @@ int m2video_init(int gamma)
     V.pLog2 = glGetUniformLocation(V.polyProg, "uLog2");
     V.pCrtc = glGetUniformLocation(V.polyProg, "uCrtc");
     glGenVertexArrays(1, &V.vao);
-    V.tiles = ssbo(0x10000);
+    V.tiles = ssbo(0x10000 + 0x8000);   /* tile RAM, then the sky panorama (64 rows x 256 names) */
     V.tex0 = ssbo(0x200000);
     V.tex1 = ssbo(0x200000);
     V.luma = ssbo(0x8000);
@@ -421,7 +460,7 @@ int m2video_init(int gamma)
     if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) { fprintf(stderr, "video: framebuffer incomplete\n"); return 0; }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     if (!V.wide_w) m2video_config(496, 0, 1);
-    if (!V.options_set) { V.dither = 1; V.filter = 1; }   /* defaults when no settings were given */
+    if (!V.options_set) { V.dither = 1; V.filter = 1; V.aniso = 1; }   /* defaults when no settings were given */
     V.lin = calloc(1, 1024 * 1024);
     V.last_char = calloc(1, 0x80000);
     V.gamma = gamma;
@@ -595,8 +634,9 @@ static int build_polygons(const M2Video *in)
     return (int)nv;
 }
 
-void m2video_options(int dither, int filter)
+void m2video_options(int dither, int filter, int aniso)
 {
+    V.aniso = aniso < 1 ? 1 : aniso > 16 ? 16 : aniso;
     V.dither = dither;
     V.options_set = 1;
     V.filter = filter;
@@ -678,6 +718,7 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     decode_chars(in->char_ram);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.tiles);
     glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, 0x10000, in->tile_ram);
+    if (in->pano) glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0x10000, (GLsizeiptr)in->pano_rows * 256 * 2, in->pano);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, V.sheet);
     glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1024, 1024, GL_RED_INTEGER, GL_UNSIGNED_BYTE, V.lin);
@@ -736,6 +777,8 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
     glUniform1i(V.uRes, V.res);
     glUniform1i(V.uEx, V.ex);
     glUniform1i(V.uHigh, 0);
+    glUniform1i(V.uPanoRows, in->pano ? in->pano_rows : 0);
+    glUniform1i(V.uPanoStart, in->pano_start);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     /* polygons */
@@ -778,6 +821,7 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
         glUniform1i(V.pEx, V.ex);
         glUniform1i(V.pDither, V.dither);
         glUniform1i(V.pFilter, V.filter);
+        glUniform1i(V.pAniso, V.aniso);
         if (V.dither == 0) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
         glDrawArrays(GL_TRIANGLES, 0, nv);
         glDisable(GL_BLEND);

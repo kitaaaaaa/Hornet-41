@@ -79,8 +79,23 @@ coin 9, start 10. Pressed wheel button numbers are written to the log, to fix th
   uses vblank). Its RAM self-test writes 0xe000-0xffff, so calibration is tracked by the program counter
   (0x05aa entry, 0x065d exit), not by RAM flags. `tests/drivetest.c` runs the board on a simulated wheel.
 
+## MAME is not a rendering reference
+
+The goal is exactly the picture of the real hardware. MAME's Model 2 rendering only technically works: it
+displays incorrectly and cannot be trusted. Matching MAME's output, or MAME's colour code, does not make the
+port's picture right. MAME code may be read for memory maps and register meanings only. Visual correctness is
+judged against the real hardware.
+
+## Colour output
+
+The game writes its colour translation table (0x1810000) as `100 + colour/31 x luma/32 x 155` for polygons and
+`100 + 5 x colour` for the tile layer (column 0x40); a zero component is 0. So in the game's table 100 is black
+and 255 full: the output stage maps `(v - 100) x 255 / 155`, which makes the tile layer an exact linear 5-to-8-bit
+expansion and polygons `colour x luma / 32`. MAME's stage (`(v - 64) x 255 / 191`) left the game's black at 48,
+which paled every colour toward white (most visibly the player's car). `--no-gamma` shows the table's raw values.
+
 ## Not verified
 
-- Colours: textures were reported as washed out. The colour path matches MAME's (including its gamma table,
-  off with `--no-gamma`); not yet compared with the original.
+- How a texel's luma-table value and the polygon's lighting combine (`table x lighting / 256`, capped at 63) is
+  still MAME's formula; nothing in the game's data has decided it yet.
 - T300 button numbers other than the pedals.
