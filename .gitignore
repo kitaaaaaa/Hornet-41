@@ -1,0 +1,15 @@
+# Whitelist: no ROM data, dumps or generated code ever.
+*
+!.gitignore
+!README.md
+!src/
+!src/**
+!tools/
+!tools/*.py
+!tests/
+!tests/*.c
+!work/
+!work/i960_known_entries.txt
+!work/m68k_known_entries.txt
+!work/discover_loop.sh
+!work/race_loop.sh
