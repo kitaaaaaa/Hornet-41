@@ -87,7 +87,7 @@ static void script_inputs(void)
         unsigned long long a = 0, b = 0;
         char name[16] = { 0 };
         int n = 0;
-        if (sscanf(p, "%llu-%llu:%15[a-z]%n", &a, &b, name, &n) < 3) break;
+        if (sscanf(p, "%llu-%llu:%15[a-z0-9]%n", &a, &b, name, &n) < 3) break;
         p += n;
         if (*p == ',') p++;
         if (m2.frame < a || m2.frame > b) continue;
@@ -96,7 +96,36 @@ static void script_inputs(void)
         else if (!strcmp(name, "gas")) m2_inputs.analog[1] = 0xe0;
         else if (!strcmp(name, "left")) m2_inputs.analog[0] = 0x20;
         else if (!strcmp(name, "right")) m2_inputs.analog[0] = 0xe0;
+        else if (!strcmp(name, "center")) m2_inputs.analog[0] = 0x80;     /* test runs (car physics log) */
+        else if (!strcmp(name, "lefthalf")) m2_inputs.analog[0] = 0x58;
+        else if (!strcmp(name, "righthalf")) m2_inputs.analog[0] = 0xa8;
+        else if (!strcmp(name, "brake")) m2_inputs.analog[2] = 0x98;
+        else if (!strcmp(name, "halfgas")) m2_inputs.analog[1] = 0x78;
+        else if (!strncmp(name, "gear", 4) && name[4] >= '1' && name[4] <= '4') {   /* shifter position (input_day.c) */
+            static const uint8_t bits[5] = { 0, 2, 1, 6, 5 };
+            m2_inputs.in1 = (uint8_t)((m2_inputs.in1 & ~0x70) | (bits[name[4] - '0'] << 4));
+        }
     }
+}
+
+/* diagnostic: M2_CARLOG=file appends, every frame, the frame number, the analog inputs, the player car record
+ * (0x300 bytes at [0x501220]) and the globals the car physics reads (tools/daytona_ac.py checks its Lua against it) */
+static void car_log(void)
+{
+    static FILE *f;
+    static int checked;
+    if (!checked) { checked = 1; const char *p = getenv("M2_CARLOG"); if (p) f = fopen(p, "wb"); }
+    if (!f) return;
+    static const uint32_t glob[] = { 0x501000, 0x501004, 0x501008, 0x501050, 0x501054, 0x501058, 0x501088, 0x501090,
+                                     0x5010c4, 0x5010d0, 0x501460, 0x501464, 0x501ab0, 0x501ab8, 0x5fe120, 0x5fe5e0,
+                                     0x5018a4, 0x5018a8, 0x501100, 0x501104, 0x501108, 0x50110c, 0x540027, 0x501220 };
+    uint32_t rec[2 + 24 + 0xc0];
+    uint32_t base = rd32(&m2.cpu, 0x501220);
+    rec[0] = (uint32_t)m2.frame;
+    rec[1] = m2_inputs.analog[0] | m2_inputs.analog[1] << 8 | m2_inputs.analog[2] << 16;
+    for (int i = 0; i < 24; i++) rec[2 + i] = rd32(&m2.cpu, glob[i]);
+    for (int i = 0; i < 0xc0; i++) rec[26 + i] = base ? rd32(&m2.cpu, base + 4 * i) : 0;
+    fwrite(rec, 4, sizeof rec / 4, f);
 }
 
 static void on_frame(void)
@@ -105,6 +134,7 @@ static void on_frame(void)
     while (PeekMessageA(&msg, NULL, 0, 0, PM_REMOVE)) { TranslateMessage(&msg); DispatchMessageA(&msg); }
     input_update(hwnd);
     script_inputs();
+    car_log();
     RECT r;
     GetClientRect(hwnd, &r);
     /* 3D screen offsets from the tile chip's sync registers (MAME horizontal_sync_w / vertical_sync_w),
@@ -184,7 +214,7 @@ static void on_frame(void)
 /* port options (nvram/daytona_port.ini), as in the Motor Raid port: widescreen 0 off, 1 16:10, 2 16:9, 3 21:9;
  * resolution 0 auto, n = n x 384 lines; dither 0 off (translucent polygons blended 50%), 1 original, 2 scaled;
  * texture_filter 0 nearest, 1 bilinear (original); anisotropy 1 off .. 16; draw_distance 0 original, 1 whole course;
- * lod 0 original, 1 always the full models; sort_bits (experiment) 12 = full sort key precision, fewer = coarser */
+ * lod 0 original, 1 always the full models */
 static const float kAspect[] = { 0, 16.0f / 10.0f, 16.0f / 9.0f, 21.0f / 9.0f };
 static int port_wide, port_res = 1, port_dither = 1, port_filter = 1, port_aniso = 1;
 extern int m2_inf_draw, m2_max_detail;
@@ -200,10 +230,8 @@ static void port_load(void)
                        "# dither: 0 off = translucent polygons blended 50%%, 1 original checkerboard, 2 checkerboard in output pixels)\n"
                        "# texture_filter: 0 nearest, 1 bilinear (original); anisotropy: 1 off .. 16\n"
                        "# draw_distance: 0 original, 1 the whole course; lod: 0 original, 1 always the full car models\n"
-                       "# sort_bits: EXPERIMENT, polygon sort key precision 0-12 (12 = full, as before; fewer = near polygons share a key\n"
-                       "#   and draw in the game's list order), not known hardware behaviour\n"
-                       "widescreen=%d\nresolution=%d\ndither=%d\ntexture_filter=%d\nanisotropy=%d\ndraw_distance=%d\nlod=%d\nsort_bits=%d\n",
-                       port_wide, port_res, port_dither, port_filter, port_aniso, m2_inf_draw, m2_max_detail, m2geo_sort_bits);
+                       "widescreen=%d\nresolution=%d\ndither=%d\ntexture_filter=%d\nanisotropy=%d\ndraw_distance=%d\nlod=%d\n",
+                       port_wide, port_res, port_dither, port_filter, port_aniso, m2_inf_draw, m2_max_detail);
             fclose(f);
         }
         return;
@@ -217,7 +245,6 @@ static void port_load(void)
         else if (sscanf(line, "anisotropy=%d", &v) == 1) port_aniso = v < 1 ? 1 : v > 16 ? 16 : v;
         else if (sscanf(line, "draw_distance=%d", &v) == 1) m2_inf_draw = v != 0;
         else if (sscanf(line, "lod=%d", &v) == 1) m2_max_detail = v != 0;
-        else if (sscanf(line, "sort_bits=%d", &v) == 1) m2geo_sort_bits = v < 0 ? 0 : v > 12 ? 12 : v;
     }
     fclose(f);
 }
@@ -245,7 +272,6 @@ int main(int argc, char **argv)
     RegisterClassA(&wc);
     CreateDirectoryA("nvram", NULL);
     port_load();
-    if (getenv("M2_SORTBITS")) m2geo_sort_bits = atoi(getenv("M2_SORTBITS"));   /* test renders */
     if (aspect < 0) aspect = kAspect[port_wide];
     if (res < 0) res = port_res;
     /* widescreen: the arcade picture fills 4:3, the frame grows sideways to the asked shape */

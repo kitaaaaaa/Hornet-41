@@ -225,20 +225,8 @@ static void normalize3(V3 *v)
 static int sext12(uint32_t v) { v &= 0xfff; return (v & 0x800) ? -(int)(0x800 - (v & 0x7ff)) : (int)v; }
 static int sext5(uint32_t v) { v &= 0x1f; return (v & 0x10) ? (int)v - 0x20 : (int)v; }
 
-/* EXPERIMENT (port option sort_bits, not known hardware behaviour): mantissa bits of the sort key kept, 12 = all
- * (the 4.12 key as MAME has it). Fewer make polygons a little apart in depth share a key; shared keys draw in the
- * order the game lists them (src/video/m2video.c draw_cmp), later on top. */
-int m2geo_sort_bits = 12;
-
 /* 1.8.23 float to 4.12 float, as MAME float_to_zval */
-static uint16_t float_to_zval_full(float f, int32_t z_adjust);
 static uint16_t float_to_zval(float f, int32_t z_adjust)
-{
-    uint16_t k = float_to_zval_full(f, z_adjust);
-    if (m2geo_sort_bits < 12 && m2geo_sort_bits >= 0) k &= (uint16_t)~((1u << (12 - m2geo_sort_bits)) - 1u);
-    return k;
-}
-static uint16_t float_to_zval_full(float f, int32_t z_adjust)
 {
     int32_t fpint = (int32_t)f2u(f);
     int32_t exponent = ((fpint >> 23) & 0xff) - ((z_adjust >> 23) & 0xff);
@@ -325,8 +313,19 @@ static void process_polygon(int nv, uint32_t attr)
     }
     R.polygon_z = zvalue;
     if (m2geo_log_objects)   /* diagnostic: every polygon's sort data */
-        fprintf(stderr, "poly obj %08x attr %08x zmode %u cull %d min %g max %g key %04x th0 %04x\n", log_oba, attr,
-                (attr >> 10) & 3, cull, (double)min_z, (double)max_z, float_to_zval(zvalue, R.z_adjust), tex16(cb[1]));
+    {
+        float sx0 = 1e9f, sx1 = -1e9f, sy0 = 1e9f, sy1 = -1e9f;
+        for (int i = 0; i < nv; i++) if (v[i].z > 0) {
+            float sx = v[i].x / v[i].z, sy = v[i].y / v[i].z;
+            if (sx < sx0) sx0 = sx; if (sx > sx1) sx1 = sx; if (sy < sy0) sy0 = sy; if (sy > sy1) sy1 = sy;
+        }
+        fprintf(stderr, "poly obj %08x attr %08x zmode %u cull %d min %g max %g key %04x th0 %04x scr %.1f %.1f %.1f %.1f\n", log_oba, attr,
+                (attr >> 10) & 3, cull, (double)min_z, (double)max_z, float_to_zval(zvalue, R.z_adjust), tex16(cb[1]),
+                (double)sx0, (double)sx1, (double)sy0, (double)sy1);
+        fprintf(stderr, "pv %d", nv);
+        for (int i = 0; i < nv; i++) fprintf(stderr, " %.3f %.3f %.4f", (double)(v[i].x / v[i].z), (double)(v[i].y / v[i].z), (double)v[i].z);
+        fprintf(stderr, "\n");
+    }
 
     if (!cull) {
         PV a[8], b[8];

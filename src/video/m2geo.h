@@ -38,7 +38,6 @@ extern int m2geo_shallow_fill;   /* graphics option SHALLOW ROAD (src/video/m2ge
 extern int m2geo_head_cam;   /* Manx TT HEAD CAMERA (src/video/m2geo.c) */
 extern int m2geo_head_tilt;   /* its tilt up, degrees */
 extern int m2geo_head_smooth;   /* its smoothing, 0..3 */
-extern int m2geo_sort_bits;   /* EXPERIMENT: sort key mantissa bits kept, 12 = all (src/video/m2geo.c) */
 extern int m2geo_log_objects;
 #include <stdio.h>
 extern FILE *m2geo_export;   /* model export: objects of the frame parsed are listed here */

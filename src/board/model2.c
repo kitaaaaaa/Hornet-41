@@ -322,6 +322,7 @@ static void timer_write(int i, uint32_t v)
 }
 
 static void uart_pins(void);
+static int64_t uart_due(void);
 
 void m2_scheduler(I960 *c)
 {
@@ -417,6 +418,10 @@ void m2_scheduler(I960 *c)
             if (m2.timerrun[i] && m2.timerstart[i] + (int64_t)m2.timerorig[i] < next)
                 next = m2.timerstart[i] + (int64_t)m2.timerorig[i];
     }
+    {   /* the sound UART: run again when its holding register frees, so TxRDY's rise raises IRQ 10 on time */
+        int64_t u = uart_due();
+        if (u > now && u < next) next = u;
+    }
     c->next_event = next;
 }
 
@@ -500,6 +505,8 @@ static void uart_fetch(void)
     if (!U.rx_full) { int b = snd_recv_byte(); if (b >= 0) { U.rx_data = (uint8_t)b; U.rx_full = 1; } }
 }
 uint32_t uart_busy_reads, uart_bytes_sent;
+/* when a byte waits in the holding register: the cycle the shift register takes it (0 = nothing waiting) */
+static int64_t uart_due(void) { return U.hold_full ? U.shift_until : 0; }
 static int uart_txrdy(void) { uart_tx_step(); return !U.hold_full; }
 static uint8_t uart_status(void)
 {
@@ -528,7 +535,19 @@ static uint8_t uart_read(int reg)
 }
 static void uart_write(int reg, uint8_t v)
 {
-    if (!reg) { uart_tx_step(); U.hold = v; U.hold_full = 1; uart_bytes_sent++; uart_tx_step(); uart_pins(); return; }
+    if (!reg) {
+        uart_tx_step();
+        U.hold = v; U.hold_full = 1; uart_bytes_sent++;
+        /* the 8251 drops TxRDY when the CPU writes a character and raises it again when the character moves
+         * to the shift register; the rise is what interrupts the game's sender (0x19F98, one byte per IRQ 10).
+         * Before this, TxRDY was only looked at here, after the move, so it never seemed to fall: no interrupt,
+         * the game's 16-command sound queue (0x503001) filled and dropped commands, such as the skid's stop. */
+        U.txrdy_pin = 0;
+        uart_tx_step();
+        uart_pins();
+        if (U.hold_full && (int64_t)m2.cpu.next_event > U.shift_until) m2.cpu.next_event = U.shift_until;
+        return;
+    }
     if (U.next_mode) { U.mode = v; U.next_mode = 0; fprintf(stderr, "uart: mode byte %02x\n", v); return; }
     if (v & 0x40) { U.next_mode = 1; v = 0x40; }
     U.cmd = v;
