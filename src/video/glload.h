@@ -29,6 +29,8 @@ typedef ptrdiff_t GLintptr;
 #define GL_COLOR_ATTACHMENT0 0x8CE0
 #define GL_FRAMEBUFFER_COMPLETE 0x8CD5
 #define GL_RGBA8 0x8058
+#define GL_RGBA32F 0x8814
+#define GL_COLOR_ATTACHMENT1 0x8CE1
 
 #define GLFUNCS(X) \
     X(GLuint, glCreateShader, (GLenum t)) \
@@ -53,7 +55,11 @@ typedef ptrdiff_t GLintptr;
     X(void, glBindBufferBase, (GLenum t, GLuint i, GLuint b)) \
     X(void, glGenVertexArrays, (GLsizei n, GLuint *a)) \
     X(void, glBindVertexArray, (GLuint a)) \
-    X(void, glActiveTexture, (GLenum t))     X(void, glVertexAttribPointer, (GLuint i, GLint n, GLenum t, GLboolean norm, GLsizei stride, const void *p))     X(void, glEnableVertexAttribArray, (GLuint i))     X(void, glGenFramebuffers, (GLsizei n, GLuint *f))     X(void, glBindFramebuffer, (GLenum t, GLuint f))     X(void, glFramebufferTexture2D, (GLenum t, GLenum a, GLenum tt, GLuint tex, GLint level))     X(GLenum, glCheckFramebufferStatus, (GLenum t))     X(void, glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield m, GLenum f))     X(void, glUniform1iv, (GLint l, GLsizei n, const GLint *v))
+    X(void, glActiveTexture, (GLenum t))     X(void, glVertexAttribPointer, (GLuint i, GLint n, GLenum t, GLboolean norm, GLsizei stride, const void *p))     X(void, glEnableVertexAttribArray, (GLuint i))     X(void, glGenFramebuffers, (GLsizei n, GLuint *f))     X(void, glBindFramebuffer, (GLenum t, GLuint f))     X(void, glFramebufferTexture2D, (GLenum t, GLenum a, GLenum tt, GLuint tex, GLint level))     X(GLenum, glCheckFramebufferStatus, (GLenum t))     X(void, glBlitFramebuffer, (GLint sx0, GLint sy0, GLint sx1, GLint sy1, GLint dx0, GLint dy0, GLint dx1, GLint dy1, GLbitfield m, GLenum f))     X(void, glUniform1iv, (GLint l, GLsizei n, const GLint *v)) \
+    X(void, glDrawBuffers, (GLsizei n, const GLenum *b)) \
+    X(void, glClearBufferfv, (GLenum b, GLint i, const GLfloat *v)) \
+    X(void, glDisablei, (GLenum c, GLuint i)) \
+    X(void, glCopyImageSubData, (GLuint s, GLenum st, GLint sl, GLint sx, GLint sy, GLint sz, GLuint d, GLenum dt, GLint dl, GLint dx, GLint dy, GLint dz, GLsizei w, GLsizei h, GLsizei dd))
 
 #define GLDECL(ret, name, args) typedef ret (APIENTRY *PFN_##name) args; extern PFN_##name name;
 GLFUNCS(GLDECL)

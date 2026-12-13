@@ -33,6 +33,7 @@ static struct {
     int viewport[4], center[4][2];
     Plane clip[4][4];
     int32_t z_adjust;
+    int layer;   /* port extension: the polygon being processed, for M2Poly.layer */
     float polygon_z;
     int cur_window;
     uint16_t texture_ram[0x10000], log_ram[0x8000];
@@ -265,6 +266,16 @@ static int clip_polygon(const PV *v, int n, PV *out, Plane pl)
 
 static uint8_t cur_bank;   /* bank of the object being parsed (M2GEO_BANK1_WORD) */
 static uint32_t log_oba;   /* diagnostic: the object being parsed (M2_OBJLOG) */
+/* Port extension, car shadows (src/video/m2video.c draws them in a pass of their own): the object being parsed
+ * is a car shadow. Daytona USA lists them from four routines, traced 2026-12-12 in a race: 0x78B4 the player's
+ * car, 0x898C, 0x8D84 and 0x9160 the others. */
+static int obj_shadow;
+static int last_ground;
+/* Port extension, wheels against car bodies (src/video/m2video.c wheel pass): the object being parsed is a car
+ * body (3) or wheels (4). Daytona USA, traced 2026-12-12: race, player car body 0x7D7C, wheels 0x810C 0x8198
+ * 0x8210 0x8288; other cars body 0x8808, all four wheels 0x882C; car select body 0x226978, wheels listed by a
+ * routine called from 0x226994. */
+static int obj_class;
 
 static uint16_t tex16(uint32_t addr)
 {
@@ -312,6 +323,16 @@ static void process_polygon(int nv, uint32_t attr)
     default: zvalue = 1e10f; break;
     }
     R.polygon_z = zvalue;
+    /* ground for the shadow pass: what the game sorts by its far corner (mode 2: road, walls, terrain) and the
+     * double-sided polygons it sorts by the near corner (mode 1 with attr bit 17: the course's decals, skid marks;
+     * not translucent ones, th0 bit 15: tyre spray);
+     * cars and other objects are mode 1, single-sided (every polygon of a race frame checked, 2026-12-12) */
+    {
+        uint32_t zm = (attr >> 10) & 3;
+        int ground = zm == 2 || (zm == 1 && ((attr >> 17) & 1) && !(th[0] & 0x8000)) || (zm == 0 && last_ground);
+        last_ground = ground;
+        R.layer = obj_shadow ? 2 : obj_class ? obj_class : ground ? 1 : 0;
+    }
     if (m2geo_log_objects)   /* diagnostic: every polygon's sort data */
     {
         float sx0 = 1e9f, sx1 = -1e9f, sy0 = 1e9f, sy1 = -1e9f;
@@ -358,6 +379,7 @@ static void process_polygon(int nv, uint32_t attr)
             p->center[1] = (int16_t)R.center[R.center_sel][1];
             p->zsort = float_to_zval(zvalue, R.z_adjust);
             p->window = (uint16_t)R.cur_window;
+            p->layer = (uint8_t)R.layer;
         }
     }
     switch ((attr >> 8) & 3) {
@@ -658,6 +680,16 @@ static const uint32_t *geo_command(uint32_t op, const uint32_t *in, const uint32
     case 0x01: case 0x11: {             /* object data */
         uint32_t tpa = in[0], tha = in[1], oba = in[2], obc = in[3];
         log_oba = oba;
+#if defined(M2_DAYTONA)
+        {
+            extern uint32_t geo_chain[0x8000][4];
+            const uint32_t *ch = geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff];
+            uint32_t w = ch[0];
+            obj_shadow = w == 0x078b4 || w == 0x0898c || w == 0x08d84 || w == 0x09160;
+            obj_class = (w == 0x07d7c || w == 0x08808 || w == 0x226978) ? 3
+                      : (w == 0x0810c || w == 0x08198 || w == 0x08210 || w == 0x08288 || w == 0x0882c || ch[1] == 0x226994) ? 4 : 0;
+        }
+#endif
         if (m2geo_export) {   /* model export (M2_EXPORT): every object of the frame, with its matrix and lighting */
             extern uint32_t geo_chain[0x8000][4];
             const uint32_t *ch = geo_chain[(uint32_t)(in - 1 - S->bufferram) & 0x7fff];

@@ -142,7 +142,10 @@ static const char *kPolyFs =
     "in vec2 vUv;\n"
     "in float vLum;   /* SMOOTH SHADING: brightness interpolated between corners (< 0 = flat) */\n"
     "flat in int vPoly;\n"
-    "out vec4 oColor;\n"
+    "layout(location = 0) out vec4 oColor;\n"
+    "layout(location = 1) out vec4 oInfo;   /* per pixel, the polygon shown: draw rank + 1, depth, layer, window + 1 */\n"
+    "uniform int uPass;   /* 0 everything but wheels and car shadows, 1 the car shadows, 2 the wheels */\n"
+    "uniform sampler2D uInfo;   /* passes 1 and 2: a copy of oInfo so far */\n"
     "layout(std430, binding = 5) readonly buffer Polys { ivec4 P[]; };\n"
     "layout(std430, binding = 6) readonly buffer Tex0 { uint T0[]; };\n"
     "layout(std430, binding = 7) readonly buffer Tex1 { uint T1[]; };\n"
@@ -221,6 +224,19 @@ static const char *kPolyFs =
     "    bank = P[vPoly * 3 + 1].z;\n"
     "    ivec2 px = ivec2(int(gl_FragCoord.x) / uRes - uEx, 383 - int(gl_FragCoord.y) / uRes);\n"
     "    if (px.x < vp.x || px.x > vp.y || px.y < vp.z || px.y > vp.w) discard;\n"
+    "    int layer = P[vPoly * 3 + 1].w & 15, win = P[vPoly * 3 + 1].w >> 4;\n"
+    "    float pz = 1.0 / gl_FragCoord.w;\n"
+    "    if (uPass == 1) {   /* a car shadow shows over what was drawn before it in the game's order, and over ground\n"
+    "                         * drawn after it unless that ground is well in front (the shadow is flat: on banked\n"
+    "                         * road, and under the course's decals and skid marks, the game's order puts it below) */\n"
+    "        vec4 s = texelFetch(uInfo, ivec2(gl_FragCoord.xy), 0);\n"
+    "        if (s.x - 1.0 > float(vPoly) && !(s.w == float(win + 1) && s.z == 1.0 && s.y > pz * 0.85)) discard;\n"
+    "    }\n"
+    "    if (uPass == 2) {   /* a wheel against a car body: the nearer shows; against anything else, the game's order */\n"
+    "        vec4 s = texelFetch(uInfo, ivec2(gl_FragCoord.xy), 0);\n"
+    "        if (s.w == float(win + 1) && s.z == 3.0) { if (pz > s.y) discard; }\n"
+    "        else if (s.x - 1.0 > float(vPoly)) discard;\n"
+    "    }\n"
     "    uint th0 = uint(h.x) & 0xffffu, th1 = uint(h.x) >> 16, th2 = uint(h.y) & 0xffffu, th3 = uint(h.y) >> 16;\n"
     "    uint renderer = (th0 >> 13) & 3u;\n"
     "    bool checker = ((th0 >> 15) & 1u) != 0u;   /* the hardware translucency: every other pixel */\n"
@@ -271,6 +287,7 @@ static const char *kPolyFs =
     "    vec3 c = vec3(xl(0, col, luma), xl(1, col, luma), xl(2, col, luma));\n"
     "    if (uGamma != 0) c = floor(max((c - 100.0) * 255.0 / 155.0 + 0.5, 0.0));   /* the game colour table: 100 = black (prog writes 100 + colour/31 x luma/32 x 155) */\n"
     "    oColor = vec4(c / 255.0, checker && uDither == 0 ? 0.5 : 1.0);\n"
+    "    oInfo = vec4(float(vPoly) + 1.0, pz, float(layer), float(win + 1));\n"
     "}\n";
 
 /* HUD: the high-priority tiles, drawn at 496x384 into their own layer, then placed on the frame.
@@ -316,6 +333,9 @@ static struct {
     GLuint prog, vao, tiles, sheet, pal, xlat;
     GLint uSheet, uPal, uXlat, uHigh, uGamma, uPanoRows, uPanoStart;
     GLuint polyProg, polyVao, polyVbo, polyInfo, tex0, tex1, luma, tex2, tex3, luma1, fbo, fboTex;
+    GLuint infoTex, infoCopy;   /* shadow pass (port extension): what each pixel shows, and its copy for reading */
+    GLint pPass, pInfo;
+    int nv_main, nv_wheel;   /* polyVbo: everything else, then the wheels from nv_main, the car shadows from nv_wheel */
     GLint pPal, pXlat, pGamma, pLog2, pCrtc, pWide, pRes, pEx, pDither, pFilter, pAniso, uRes, uEx;
     int dither, filter, aniso, options_set;   /* graphics options (m2video_options) */
     GLuint hudProg, hudFbo, hudTex, clsTex;
@@ -419,6 +439,10 @@ int m2video_init(int gamma)
     V.pGamma = glGetUniformLocation(V.polyProg, "uGamma");
     V.pLog2 = glGetUniformLocation(V.polyProg, "uLog2");
     V.pCrtc = glGetUniformLocation(V.polyProg, "uCrtc");
+    V.pPass = glGetUniformLocation(V.polyProg, "uPass");
+    V.pInfo = glGetUniformLocation(V.polyProg, "uInfo");
+    glGenTextures(1, &V.infoTex);
+    glGenTextures(1, &V.infoCopy);
     glGenVertexArrays(1, &V.vao);
     V.tiles = ssbo(0x10000 + 0x8000);   /* tile RAM, then the sky panorama (64 rows x 256 names) */
     V.tex0 = ssbo(0x200000);
@@ -601,15 +625,20 @@ static int build_polygons(const M2Video *in)
     V.info = grow(V.info, &V.icap, (size_t)f->count * 12, sizeof(int32_t));
     V.verts = grow(V.verts, &V.vcap, (size_t)f->count * 6 * 3 * 7, sizeof(float));
     size_t nv = 0;
+    /* the wheels', then the car shadows' triangles go after all others (passes of their own); k stays the game's order */
+    for (int pass = 0; pass < 3; pass++) {
+    if (pass == 1) V.nv_main = (int)nv;
+    if (pass == 2) V.nv_wheel = (int)nv;
     for (int k = 0; k < f->count; k++) {
         const M2Poly *p = &f->polys[V.order[k]];
+        if ((pass == 0 && (p->layer == 2 || p->layer == 4)) || (pass == 1 && p->layer != 4) || (pass == 2 && p->layer != 2)) continue;
         int32_t *I = &V.info[k * 12];
         I[0] = p->th[0] | (p->th[1] << 16);
         I[1] = p->th[2] | (p->th[3] << 16);
         I[2] = p->luma;
         I[3] = p->texlod;
         int shift = hud_poly_shift(p, in->crtc_x, in->crtc_y);
-        I[4] = p->center[0] + shift; I[5] = p->center[1]; I[6] = p->bank; I[7] = 0;
+        I[4] = p->center[0] + shift; I[5] = p->center[1]; I[6] = p->bank; I[7] = p->layer | (p->window << 4);
         /* MAME: rectangle(vp0 + xoffs, vp2 + xoffs, 384 - vp3 + yoffs, 384 - vp1 + yoffs), clipped to the screen */
         int x0 = p->viewport[0] + in->crtc_x + shift, x1 = p->viewport[2] + in->crtc_x + shift;
         int y0 = 384 - p->viewport[3] + in->crtc_y, y1 = 384 - p->viewport[1] + in->crtc_y;
@@ -626,6 +655,7 @@ static int build_polygons(const M2Video *in)
                 nv++;
             }
         }
+    }
     }
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, V.polyInfo);
     glBufferData(GL_SHADER_STORAGE_BUFFER, (GLsizeiptr)((size_t)f->count * 12 * sizeof(int32_t)), V.info, GL_STREAM_DRAW);
@@ -713,6 +743,15 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, V.fb_w, V.fb_h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
         glBindFramebuffer(GL_FRAMEBUFFER, V.fbo);
         glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, V.fboTex, 0);
+        GLuint it[2] = { V.infoTex, V.infoCopy };
+        for (int i = 0; i < 2; i++) {
+            glBindTexture(GL_TEXTURE_2D, it[i]);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, V.fb_w, V.fb_h, 0, GL_RGBA, GL_FLOAT, NULL);
+        }
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, V.infoTex, 0);
+        { const GLenum one = GL_COLOR_ATTACHMENT0; glDrawBuffers(1, &one); }
         if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "video: framebuffer incomplete (%dx%d)\n", V.fb_w, V.fb_h);
     }
     decode_chars(in->char_ram);
@@ -822,8 +861,30 @@ void m2video_frame(const M2Video *in, int win_w, int win_h)
         glUniform1i(V.pDither, V.dither);
         glUniform1i(V.pFilter, V.filter);
         glUniform1i(V.pAniso, V.aniso);
-        if (V.dither == 0) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); }
-        glDrawArrays(GL_TRIANGLES, 0, nv);
+        if (V.dither == 0) { glEnable(GL_BLEND); glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA); glDisablei(GL_BLEND, 1); }
+        /* pass 0: everything but the car shadows, in the game's order, noting what each pixel shows */
+        const GLenum both[2] = { GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1 }, one = GL_COLOR_ATTACHMENT0;
+        const GLfloat zero[4] = { 0, 0, 0, 0 };
+        glDrawBuffers(2, both);
+        glClearBufferfv(GL_COLOR, 1, zero);
+        glUniform1i(V.pPass, 0);
+        glDrawArrays(GL_TRIANGLES, 0, V.nv_main);
+        glActiveTexture(GL_TEXTURE0 + 5);
+        glBindTexture(GL_TEXTURE_2D, V.infoCopy);
+        glUniform1i(V.pInfo, 5);
+        /* pass 2: the wheels (port extension), still noting what each pixel shows */
+        if (V.nv_wheel > V.nv_main) {
+            glCopyImageSubData(V.infoTex, GL_TEXTURE_2D, 0, 0, 0, 0, V.infoCopy, GL_TEXTURE_2D, 0, 0, 0, 0, V.fb_w, V.fb_h, 1);
+            glUniform1i(V.pPass, 2);
+            glDrawArrays(GL_TRIANGLES, V.nv_main, V.nv_wheel - V.nv_main);
+        }
+        glDrawBuffers(1, &one);
+        /* pass 1: the car shadows (port extension) */
+        if (nv > V.nv_wheel) {
+            glCopyImageSubData(V.infoTex, GL_TEXTURE_2D, 0, 0, 0, 0, V.infoCopy, GL_TEXTURE_2D, 0, 0, 0, 0, V.fb_w, V.fb_h, 1);
+            glUniform1i(V.pPass, 1);
+            glDrawArrays(GL_TRIANGLES, V.nv_wheel, nv - V.nv_wheel);
+        }
         glDisable(GL_BLEND);
     }
 

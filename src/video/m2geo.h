@@ -14,6 +14,7 @@ typedef struct M2Poly {
     uint16_t zsort;                        /* 4.12 z-sort value */
     uint16_t window;
     uint8_t bank;                          /* 0 = Motor Raid's video state, 1 = Manx TT's (stage 7, src/board/manx.c) */
+    uint8_t layer;                         /* port extension (src/video/m2video.c): 0 object, 1 ground, 2 car shadow, 3 car body, 4 wheel */
 } M2Poly;
 
 typedef struct M2Frame {
